@@ -4,11 +4,67 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, ClearType};
 use crossterm::{cursor, execute, queue, style, terminal};
 use std::env;
 use std::fs;
-use std::io::{stdout, Write};
+use std::io::{stderr, stdout, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const HEADER_ROWS: u16 = 1;
+
+/// Retourne un emoji en fonction de l'extension du fichier
+fn get_file_emoji(path: &Path) -> &'static str {
+    if path.is_dir() {
+        return "📁";
+    }
+    
+    let ext = path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    
+    match ext.as_str() {
+        // Images
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "svg" | "ico" | "webp" => "🖼️",
+        
+        // Vidéos
+        "mp4" | "avi" | "mkv" | "mov" | "wmv" | "flv" | "webm" => "🎬",
+        
+        // Audio
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" => "🎵",
+        
+        // Documents
+        "pdf" => "📕",
+        "doc" | "docx" => "📘",
+        "xls" | "xlsx" => "📊",
+        "ppt" | "pptx" => "📙",
+        "txt" | "md" | "rst" => "📄",
+        
+        // Code
+        "rs" => "🦀",
+        "py" => "🐍",
+        "js" | "jsx" | "ts" | "tsx" => "📜",
+        "html" | "htm" => "🌐",
+        "css" | "scss" | "sass" => "🎨",
+        "json" | "yaml" | "yml" | "toml" | "xml" => "⚙️",
+        "c" | "cpp" | "cc" | "h" | "hpp" => "🔧",
+        "java" => "☕",
+        "go" => "🐹",
+        "php" => "🐘",
+        "rb" => "💎",
+        "sh" | "bash" | "zsh" => "🐚",
+        
+        // Archives
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" => "📦",
+        
+        // Exécutables
+        "exe" | "app" | "dmg" | "deb" | "rpm" => "⚡",
+        
+        // Base de données
+        "db" | "sqlite" | "sql" => "🗄️",
+        
+        // Autres
+        _ => "📄",
+    }
+}
 
 #[derive(Debug, Clone)]
 enum RootType {
@@ -295,21 +351,28 @@ fn render(
     scroll_offset: usize,
     root: &Path,
 ) -> Result<()> {
-    let mut out = stdout();
-    let (_, term_height) = terminal::size()?;
+    let mut out = stderr();
+    let (_, term_height) = terminal::size().unwrap_or((80, 24));
     let viewport_rows = term_height.saturating_sub(HEADER_ROWS) as usize;
 
+    // On ne clear plus tout l'écran, on part du coin haut-gauche
     queue!(
         out,
         cursor::Hide,
-        terminal::Clear(ClearType::All),
+        cursor::MoveTo(0, 0),
+        terminal::Clear(ClearType::FromCursorDown),
         style::ResetColor,
         style::SetAttribute(style::Attribute::Reset)
     )?;
 
     render_header(&mut out, root)?;
 
-    let start = scroll_offset.min(visible.len());
+    if visible.is_empty() {
+        out.flush()?;
+        return Ok(());
+    }
+
+    let start = scroll_offset.min(visible.len().saturating_sub(1));
     let end = (start + viewport_rows).min(visible.len());
 
     for (line_idx, vis_idx) in (start..end).enumerate() {
@@ -317,7 +380,12 @@ fn render(
         let e = &entries[i];
         let y = HEADER_ROWS + line_idx as u16;
 
-        queue!(out, cursor::MoveTo(0, y), terminal::Clear(ClearType::CurrentLine))?;
+        // Clear seulement la ligne où on va écrire
+        queue!(
+            out,
+            cursor::MoveTo(0, y),
+            terminal::Clear(ClearType::CurrentLine)
+        )?;
 
         if vis_idx == cursor_pos {
             queue!(out, style::SetAttribute(style::Attribute::Reverse))?;
@@ -341,19 +409,21 @@ fn render(
 
         if e.is_dir {
             let marker = if e.expanded { "▾" } else { "▸" };
+            let emoji = get_file_emoji(&e.path);
             queue!(
                 out,
                 style::SetForegroundColor(style::Color::Blue),
                 style::SetAttribute(style::Attribute::Bold),
-                style::Print(format!("{} {}", marker, e.name)),
+                style::Print(format!("{} {} {}", marker, emoji, e.name)),
                 style::ResetColor,
                 style::SetAttribute(style::Attribute::Reset),
             )?;
         } else {
+            let emoji = get_file_emoji(&e.path);
             queue!(
                 out,
                 style::SetForegroundColor(style::Color::White),
-                style::Print(format!("  {}", e.name)),
+                style::Print(format!("  {} {}", emoji, e.name)),
                 style::ResetColor,
             )?;
         }
@@ -436,7 +506,8 @@ fn main() -> Result<()> {
     let mut entries = build_full_tree(&root, &favorites)?;
 
     enable_raw_mode()?;
-    execute!(stdout(), terminal::EnterAlternateScreen, cursor::Hide)?;
+    let mut term = stderr();
+    execute!(term, terminal::EnterAlternateScreen, cursor::Hide)?;
 
     let mut cursor_pos: usize = 0;
     let mut scroll_offset: usize = 0;
@@ -449,9 +520,13 @@ fn main() -> Result<()> {
     loop {
         match read()? {
             Event::Key(k) => {
-                let (_, term_height) = terminal::size()?;
+                let (_, term_height) = terminal::size().unwrap_or((80, 24));
                 let available_height =
                     (term_height as usize).saturating_sub(HEADER_ROWS as usize).max(1);
+
+                // Calculer les seuils pour le scroll anticipé
+                let scroll_threshold_top = available_height / 3;
+                let scroll_threshold_bottom = (available_height * 2) / 3;
 
                 visible = build_visible_indices(&entries);
                 if visible.is_empty() {
@@ -473,16 +548,29 @@ fn main() -> Result<()> {
                     KeyCode::Up => {
                         if cursor_pos > 0 {
                             cursor_pos -= 1;
-                            if cursor_pos < scroll_offset {
-                                scroll_offset = cursor_pos;
+                            
+                            // Position relative du curseur dans la fenêtre visible
+                            let cursor_relative = cursor_pos.saturating_sub(scroll_offset);
+                            
+                            // Scroll anticipé vers le haut (quand on est dans le premier tiers)
+                            if cursor_relative < scroll_threshold_top && scroll_offset > 0 {
+                                scroll_offset = scroll_offset.saturating_sub(1);
                             }
                         }
                     }
                     KeyCode::Down => {
                         if cursor_pos + 1 < visible.len() {
                             cursor_pos += 1;
-                            if cursor_pos >= scroll_offset + available_height {
-                                scroll_offset = cursor_pos + 1 - available_height;
+                            
+                            // Position relative du curseur dans la fenêtre visible
+                            let cursor_relative = cursor_pos.saturating_sub(scroll_offset);
+                            
+                            // Scroll anticipé vers le bas (quand on dépasse les 2/3)
+                            if cursor_relative > scroll_threshold_bottom {
+                                let max_scroll = visible.len().saturating_sub(available_height);
+                                if scroll_offset < max_scroll {
+                                    scroll_offset += 1;
+                                }
                             }
                         }
                     }
@@ -576,6 +664,14 @@ fn main() -> Result<()> {
                     if let Some(target_idx) = jump_to_idx {
                         if let Some(new_row) = visible.iter().position(|&i| i == target_idx) {
                             cursor_pos = new_row;
+                            
+                            // Ajuster le scroll pour centrer approximativement le curseur
+                            let cursor_relative = cursor_pos.saturating_sub(scroll_offset);
+                            if cursor_relative < scroll_threshold_top {
+                                scroll_offset = cursor_pos.saturating_sub(scroll_threshold_top);
+                            } else if cursor_relative > scroll_threshold_bottom {
+                                scroll_offset = cursor_pos.saturating_sub(scroll_threshold_bottom);
+                            }
                         }
                     }
 
@@ -584,11 +680,6 @@ fn main() -> Result<()> {
                     }
 
                     let max_scroll = visible.len().saturating_sub(available_height);
-                    if cursor_pos < scroll_offset {
-                        scroll_offset = cursor_pos;
-                    } else if cursor_pos >= scroll_offset + available_height {
-                        scroll_offset = cursor_pos + 1 - available_height;
-                    }
                     scroll_offset = scroll_offset.min(max_scroll);
                 }
 
@@ -602,7 +693,8 @@ fn main() -> Result<()> {
         }
     }
 
-    execute!(stdout(), cursor::Show, terminal::LeaveAlternateScreen)?;
+    let mut term = stderr();
+    execute!(term, cursor::Show, terminal::LeaveAlternateScreen)?;
     disable_raw_mode()?;
 
     // Construction de la liste finale à renvoyer sur stdout
