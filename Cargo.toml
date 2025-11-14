@@ -1,6 +1,13 @@
 [package]
 name = "file_manager"
 version = "0.1.0"
-edition = "2024"
+edition = "2021"
+
+[[bin]]
+name = "xp"
+path = "src/main.rs"
 
 [dependencies]
+anyhow = "1"
+crossterm = "0.29"
+dirs = "6"
